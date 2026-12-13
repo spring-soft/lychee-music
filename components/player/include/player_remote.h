@@ -12,6 +12,7 @@
  *
  * ⚠️ 这里的 HTTP 都是**阻塞**的（1~4 秒），只能在 player 任务里调，绝不能在 UI 任务里调。
  *    UI 只通过 player_status_get()/player_queue_* 拿快照（加锁拷贝，不阻塞）。
+ *    player.c 会按播放状态自适应决定下一次同步时间；命令发出后立即补拉状态。
  */
 #pragma once
 
@@ -33,6 +34,12 @@ typedef struct {
     char     state[12];          /* playing / paused / stopped */
     uint32_t pos_ms;
     uint32_t dur_ms;
+    bool     cache_active;
+    int      cache_pct;
+    int      cache_download_pct;
+    uint32_t cache_bytes, cache_total;
+    char     cache_state[24];
+    char     cache_note[80];
     int      volume;             /* 0..100 */
     int      back;               /* 0 = Navidrome / 1 = QQ 音乐 */
     uint32_t gen;                /* 服务器队列版本（变了才去拉队列明细） */
@@ -54,6 +61,8 @@ const char *player_remote_last_err(void);
 
 /* 下面这些是命令，阻塞 HTTP（1~4s），只能在 player 任务里调 */
 esp_err_t player_remote_toggle(void);
+esp_err_t player_remote_pause(void);
+esp_err_t player_remote_resume(void);
 esp_err_t player_remote_next(void);
 esp_err_t player_remote_prev(void);
 esp_err_t player_remote_seek(uint32_t pos_ms);

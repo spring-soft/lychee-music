@@ -76,6 +76,19 @@ void player_status_set_progress(uint32_t position_ms, bool playing, bool paused,
     xSemaphoreGive(s_lock);
 }
 
+void player_status_set_preparing(bool preparing, int pct, const char *state)
+{
+    if (s_lock == NULL) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_st.preparing = preparing;
+    s_st.preparing_pct = (uint8_t)pct;
+    strlcpy(s_st.preparing_state, preparing && state ? state : "",
+            sizeof(s_st.preparing_state));
+    xSemaphoreGive(s_lock);
+}
+
 void player_status_set_starred(bool starred)
 {
     if (s_lock == NULL) return;

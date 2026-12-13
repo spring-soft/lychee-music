@@ -24,7 +24,6 @@
 #include "freertos/task.h"
 #include "cJSON.h"
 #include "assets.h"
-#include "usblink.h"
 #include "player_remote.h"
 #include "app_core.h"
 #include "audio_engine.h"
@@ -278,7 +277,8 @@ static esp_err_t h_status(httpd_req_t *req)
      *   蓝牙音箱也是服务器出声，判断条件就是"不是本机"。 */
     bool remote = (player_out() != PLAYER_OUT_LOCAL);
     if (remote) {
-        state = st.playing ? "PLAYING" : (st.paused ? "PAUSED" : "IDLE");
+        state = st.preparing ? "BUFFERING"
+                             : (st.playing ? "PLAYING" : (st.paused ? "PAUSED" : "IDLE"));
     }
 
     cJSON *o = cJSON_CreateObject();
@@ -301,8 +301,11 @@ static esp_err_t h_status(httpd_req_t *req)
                           remote ? (st.playing && !st.paused)
                                  : (aes == AE_STATE_PLAYING && !audio_engine_is_paused()));
     cJSON_AddBoolToObject(o, "paused", remote ? st.paused : audio_engine_is_paused());
-    cJSON_AddNumberToObject(o, "vol", player_volume_get());
-    cJSON_AddBoolToObject(o, "muted", player_is_muted());
+    cJSON_AddBoolToObject(o, "preparing", remote && st.preparing);
+    cJSON_AddNumberToObject(o, "prepare_pct", remote ? st.preparing_pct : 0);
+    cJSON_AddStringToObject(o, "prepare_state", remote ? st.preparing_state : "");
+    cJSON_AddNumberToObject(o, "vol", remote ? st.volume : player_volume_get());
+    cJSON_AddBoolToObject(o, "muted", remote ? (st.volume == 0) : player_is_muted());
     cJSON_AddNumberToObject(o, "bright", player_brightness());
     cJSON_AddNumberToObject(o, "gen", st.gen);      /* ★ 每次换歌 +1，前端靠它对账 */
     /* ★ 播放设备：0=本机（ESP 出声）/ 1=服务器（那台接 USB DAC 的机器出声）*/
@@ -1334,62 +1337,6 @@ static esp_err_t h_dl_stat(httpd_req_t *req)
     return httpd_resp_send(req, buf, n);
 }
 
-/* ============================================================ 有线联动（串口指令）
- *
- * 场景：**没有可用 WiFi 的时候**靠那根 USB 数据线（烧录口）救场：
- *   板子开热点 → 手机连上访问本页 → 把 WiFi 账号密码填进来 →
- *   通过串口让服务器也连上同一个 WiFi → 双方拿到 IP →
- *   再把"服务器地址"（QQ API :3210 / 音乐流 :4533）校准成服务器的新 IP。
- *
- * 协议见 components/usblink/include/usblink.h（一行一条，ESP< / ESP> 前缀）。
- */
-static esp_err_t h_link(httpd_req_t *req)
-{
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddBoolToObject(o, "ready", usblink_ready());
-    cJSON_AddNumberToObject(o, "rx", usblink_rx_lines());
-    cJSON_AddNumberToObject(o, "tx", usblink_tx_lines());
-    cJSON_AddStringToObject(o, "last_cmd", usblink_last_cmd());
-    cJSON_AddStringToObject(o, "last_reply", usblink_last_reply());
-    return send_json(req, o);
-}
-
-/* GET /api/link/cmd?c=<指令>：把一条指令发给服务器（如 WIFI ssid pass / HOTSPOT / STATUS） */
-static esp_err_t h_link_cmd(httpd_req_t *req)
-{
-    char c[160] = {0};
-    if (!query_str(req, "c", c, sizeof(c)) || c[0] == 0) {
-        return fail(req, "400 Bad Request", "缺少 c（要发给服务器的指令）");
-    }
-    esp_err_t err = usblink_send(c);
-    if (err != ESP_OK) {
-        return fail(req, "503 Service Unavailable",
-                    "有线通道没就绪（板子插在服务器上了吗？）");
-    }
-    return ok_json(req);
-}
-
-/* GET /api/link/adopt?ip=x.x.x.x —— 把服务器地址校准成这个 IP。
- * 用途：配网成功后一条请求把 QQ API 和音乐流的地址都对齐，不用用户手抄 IP。 */
-static esp_err_t h_link_adopt(httpd_req_t *req)
-{
-    char ip[64] = {0};
-    if (!query_str(req, "ip", ip, sizeof(ip)) || ip[0] == 0) {
-        return fail(req, "400 Bad Request", "缺少 ip");
-    }
-    char qhost[96], nhost[96];
-    snprintf(qhost, sizeof(qhost), "http://%s:3210", ip);
-    snprintf(nhost, sizeof(nhost), "http://%s:4533", ip);
-    esp_err_t e1 = qqmusic_set_config(qhost, true);
-    esp_err_t e2 = subsonic_set_config(nhost, NULL, NULL, NULL, 0);
-    ESP_LOGW(TAG, "有线配网：服务器地址校准为 %s（QQ）/%s（音乐流）", qhost, nhost);
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddBoolToObject(o, "ok", e1 == ESP_OK && e2 == ESP_OK);
-    cJSON_AddStringToObject(o, "qq", qhost);
-    cJSON_AddStringToObject(o, "nav", nhost);
-    return send_json(req, o);
-}
-
 /* GET /api/queue/more —— 让播放器再取一批歌追加到队列尾（列表拉到底时用）。
  * 只在【本机播放】有意义；服务器模式由服务器自己续。
  * ⚠️ 这里**不直接发 HTTP**（httpd 任务里做网络请求会把网页卡住），只置标记，
@@ -1401,34 +1348,6 @@ static esp_err_t h_queue_more(httpd_req_t *req)
     cJSON_AddBoolToObject(o, "ok", true);
     cJSON_AddStringToObject(o, "note", "已请求加载更多，约 1~3 秒后重新拉队列");
     cJSON_AddNumberToObject(o, "count", player_queue_count());
-    return send_json(req, o);
-}
-
-/* GET /api/link/provision?ssid=&pass= —— 启动"一键配网"（流程跑在设备上，页面关了也继续） */
-static esp_err_t h_link_provision(httpd_req_t *req)
-{
-    char ssid[64] = {0}, pass[96] = {0};
-    if (!query_str(req, "ssid", ssid, sizeof(ssid)) || ssid[0] == 0) {
-        return fail(req, "400 Bad Request", "缺少 ssid");
-    }
-    (void)query_str(req, "pass", pass, sizeof(pass));
-    esp_err_t err = usblink_provision_start(ssid, pass);
-    if (err == ESP_ERR_INVALID_STATE) return fail(req, "409 Conflict", "已经有一个配网在跑了");
-    if (err != ESP_OK) return fail(req, "500 Internal Server Error", "启动配网任务失败");
-    return ok_json(req);
-}
-
-/* GET /api/link/provision/status —— 看配网进度（AP 断过、页面刷新过，这里都还有） */
-static esp_err_t h_link_provision_status(httpd_req_t *req)
-{
-    int pct = 0;
-    char msg[160] = {0};
-    bool running = usblink_provision_status(&pct, msg, sizeof(msg));
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddBoolToObject(o, "running", running);
-    cJSON_AddNumberToObject(o, "pct", pct);
-    cJSON_AddStringToObject(o, "msg", msg);
-    cJSON_AddStringToObject(o, "ip", net_mgr_ip_str());
     return send_json(req, o);
 }
 
@@ -1971,12 +1890,6 @@ esp_err_t web_console_start(void)
         /* 下载（固件转发给服务器的下载接口，见 dl_forward 的说明） */
         { .uri = "/api/dl",              .method = HTTP_GET,  .handler = h_dl },
         { .uri = "/api/dl/stat",         .method = HTTP_GET,  .handler = h_dl_stat },
-        /* 有线联动（串口）：无网时通过数据线指挥服务器开热点/配网 */
-        { .uri = "/api/link",            .method = HTTP_GET,  .handler = h_link },
-        { .uri = "/api/link/cmd",        .method = HTTP_GET,  .handler = h_link_cmd },
-        { .uri = "/api/link/adopt",      .method = HTTP_GET,  .handler = h_link_adopt },
-        { .uri = "/api/link/provision",  .method = HTTP_GET,  .handler = h_link_provision },
-        { .uri = "/api/link/provision/status", .method = HTTP_GET, .handler = h_link_provision_status },
         /* 音质挡位：GET 读、POST 写，同一个处理器按 method 分支 */
         { .uri = "/api/quality",         .method = HTTP_GET,  .handler = h_quality },
         { .uri = "/api/quality",         .method = HTTP_POST, .handler = h_quality },

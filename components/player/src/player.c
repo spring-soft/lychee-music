@@ -1410,13 +1410,55 @@ static void do_search(const char *q)
 
  * 用户在菜单里把「设备」切成"服务器"之后，歌由服务器（接了 USB DAC 的那台）
  * 出声，ESP 只当遥控器。这里做三件事：
- *   ① 每秒把服务器的状态/队列镜像到本地 —— 于是 UI/网页/按键全都不用改；
+ *   ① 按播放状态自适应同步服务器状态/队列 —— 于是 UI/网页/按键全都不用改；
  *   ② 把播放类命令转发给服务器；
  *   ③ 切换设备时做"同一首、同一进度"的接管。
  *
  * ⚠️ 这里的 HTTP 都是阻塞的，所以**只在 player 任务里调**（UI 任务调会把界面卡住）。
  */
 static uint32_t s_remote_gen = 0;
+static int64_t  s_remote_sync_due_ms;
+
+#define REMOTE_SYNC_PLAYING_MS  1000
+#define REMOTE_SYNC_PAUSED_MS   3000
+#define REMOTE_SYNC_IDLE_MS    10000
+
+static void remote_schedule_next_sync(void)
+{
+    remote_status_t rs;
+    player_remote_status(&rs);
+    int64_t delay = REMOTE_SYNC_IDLE_MS;
+    if (rs.valid) {
+        if (strcmp(rs.state, "playing") == 0)      delay = REMOTE_SYNC_PLAYING_MS;
+        else if (strcmp(rs.state, "preparing") == 0) delay = REMOTE_SYNC_PLAYING_MS;
+        else if (strcmp(rs.state, "paused") == 0) delay = REMOTE_SYNC_PAUSED_MS;
+    }
+    s_remote_sync_due_ms = esp_timer_get_time() / 1000 + delay;
+}
+
+static bool remote_cmd_done(esp_err_t err)
+{
+    if (err != ESP_OK) ESP_LOGW(TAG, "远程命令失败: %s", esp_err_to_name(err));
+    s_remote_sync_due_ms = 0;       /* 下一轮循环立刻拉状态，别等轮询周期 */
+    return true;
+}
+
+static void remote_apply_volume(int vol)
+{
+    if (vol < 0) vol = 0;
+    if (vol > 100) vol = 100;
+    if (s_volume == vol && s_vol_target == vol && s_vol_remote == vol) return;
+
+    /* 远程模式以服务器音量为权威；屏幕调音量页和网页都读 s_vol_target。 */
+    s_volume = s_vol_target = s_vol_remote = vol;
+    if (s_out == PLAYER_OUT_BT) {
+        s_vol_bt = vol;
+        settings_set_int_lazy("vol_bt", s_vol_bt);
+    } else {
+        s_vol_dac = vol;
+        settings_set_int_lazy("vol_dac", s_vol_dac);
+    }
+}
 
 static void remote_sync(void)
 {
@@ -1434,6 +1476,7 @@ static void remote_sync(void)
             last_log = now;
             ESP_LOGW(TAG, "服务器状态拿不到：%s", player_remote_last_err());
         }
+        remote_schedule_next_sync();
         return;
     }
     remote_status_t rs;
@@ -1470,9 +1513,12 @@ static void remote_sync(void)
     player_status_set_progress(rs.pos_ms,
                                strcmp(rs.state, "playing") == 0,
                                strcmp(rs.state, "paused") == 0, false);
+    player_status_set_preparing(rs.cache_active, rs.cache_pct, rs.cache_state);
+    remote_apply_volume(rs.volume);
     player_status_set_volume(rs.volume);
     /* 「来源」的显示跟服务器实际在放的对齐（用户可能在网页上换了来源）*/
     s_back = (rs.back == 1) ? PLAYER_BACK_QQ : PLAYER_BACK_NAV;
+    remote_schedule_next_sync();
 }
 
 /* 返回 true = 这条命令已经转给服务器，别再走本机逻辑 */
@@ -1480,25 +1526,32 @@ static bool remote_handle_cmd(const player_cmd_t *c)
 {
     int back = (s_back == PLAYER_BACK_QQ) ? 1 : 0;
     switch (c->kind) {
-        case CMD_NEXT:    player_remote_next();   return true;
-        case CMD_PREV:    player_remote_prev();   return true;
-        case CMD_TOGGLE:  player_remote_toggle(); return true;
-        case CMD_RESTART: player_remote_seek(0);  return true;
-        case CMD_SEEK:    player_remote_seek((uint32_t)c->iarg); return true;
+        case CMD_NEXT:    return remote_cmd_done(player_remote_next());
+        case CMD_PREV:    return remote_cmd_done(player_remote_prev());
+        case CMD_TOGGLE: {
+            player_status_t st;
+            player_status_get(&st);
+            if (st.paused)  return remote_cmd_done(player_remote_resume());
+            if (st.playing) return remote_cmd_done(player_remote_pause());
+            return remote_cmd_done(player_remote_toggle());
+        }
+        case CMD_RESTART: return remote_cmd_done(player_remote_seek(0));
+        case CMD_SEEK:    return remote_cmd_done(player_remote_seek((uint32_t)c->iarg));
 
         case CMD_PLAY_INDEX: {
             /* 列表页选中的那首：用 id 让服务器放（它自己会插进队列）*/
             sub_song_t s;
             if (player_queue_get(c->iarg, &s)) {
-                player_remote_play_id(s.back, s.id);
+                esp_err_t err = player_remote_play_id(s.back, s.id);
                 player_status_set_queue(c->iarg, player_queue_count(), NULL, false);
+                remote_cmd_done(err);
             }
             return true;
         }
         case CMD_PLAY_ID: {
             int b = c->meta.id[0] ? (int)c->meta.back : back;
-            player_remote_play_id(b, c->meta.id[0] ? c->meta.id : c->sid);
-            return true;
+            return remote_cmd_done(player_remote_play_id(
+                b, c->meta.id[0] ? c->meta.id : c->sid));
         }
         case CMD_SET_SOURCE: {
             /* 只更新本地"当前模式"（菜单要显示），列表由服务器建 */
@@ -1509,19 +1562,17 @@ static bool remote_handle_cmd(const player_cmd_t *c)
                 if (c->iarg < 0 || c->iarg >= PLAYER_SRC_COUNT) return true;
                 s_src = (player_src_t)c->iarg;
             }
-            player_remote_play_mode(back, c->iarg, 0, 0);
-            return true;
+            return remote_cmd_done(player_remote_play_mode(back, c->iarg, 0, 0));
         }
         case CMD_SET_BACK: {
             if (c->iarg < 0 || c->iarg >= PLAYER_BACK_COUNT) return true;
             s_back = (player_back_t)c->iarg;
             /* 两个后端的模式下标含义不同，切过去按"该后端记住的模式" */
-            player_remote_play_mode(c->iarg, player_mode(), 0, 0);
-            return true;
+            return remote_cmd_done(player_remote_play_mode(c->iarg, player_mode(), 0, 0));
         }
-        case CMD_VOLUME:
+        case CMD_VOLUME: {
             s_volume = c->iarg < 0 ? 0 : (c->iarg > 100 ? 100 : c->iarg);
-            player_remote_volume(s_mute_target ? 0 : s_volume);
+            esp_err_t err = player_remote_volume(s_mute_target ? 0 : s_volume);
             player_status_set_volume(s_mute_target ? 0 : s_volume);
             s_vol_remote = s_volume;
             if (s_out == PLAYER_OUT_BT) {
@@ -1532,12 +1583,14 @@ static bool remote_handle_cmd(const player_cmd_t *c)
                 settings_set_int_lazy("vol_dac", s_vol_dac);
             }
             ESP_LOGI(TAG, "音量 %d%%（服务器/蓝牙）", s_volume);
-            return true;
-        case CMD_MUTE:
+            return remote_cmd_done(err);
+        }
+        case CMD_MUTE: {
             /* 服务器那边没有本机的 DAC 硬静音，只能靠音量 0（够用）*/
-            player_remote_volume(c->barg ? 0 : s_volume);
+            esp_err_t err = player_remote_volume(c->barg ? 0 : s_volume);
             player_status_set_volume(c->barg ? 0 : s_volume);
-            return true;
+            return remote_cmd_done(err);
+        }
         case CMD_RESUME:
             /* 服务器模式下开机不驱动本机播放（player_resume 那边也会直接跳过）*/
             return true;
@@ -1840,16 +1893,13 @@ static void player_task(void *arg)
             ESP_LOGW(TAG, "定时关闭：时间到 → 已暂停播放");
         }
 
-        /* ★ 设备=服务器/蓝牙音箱：本机不出声。每秒拉一次服务器的状态/队列镜像过来，
+        /* ★ 设备=服务器/蓝牙音箱：本机不出声。按状态自适应拉服务器状态，
+         *   播放 1s / 暂停 3s / 停止或离线 10s；远程命令后立即补拉。
          *   其余周期活儿（落盘/补发收藏）照常，然后**跳过本机引擎逻辑** ——
          *   否则会去读一个已经停掉的 audio_engine 状态，凭空"下一首"。 */
         if (out_remote()) {
-            static int64_t last_sync;
             int64_t now = esp_timer_get_time() / 1000;
-            if (now - last_sync >= 1000) {
-                last_sync = now;
-                remote_sync();
-            }
+            if (s_remote_sync_due_ms == 0 || now >= s_remote_sync_due_ms) remote_sync();
             continue;
         }
 

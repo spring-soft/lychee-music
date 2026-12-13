@@ -850,16 +850,19 @@ esp_err_t subsonic_cover_raw_url(const char *url, int size_px,
      *    而 esp_new_jpeg 只能解 JPEG，表现是"这首歌没有封面"。
      *    所以两道闸：① 超过尺寸上限就别下了（省掉几万字节的浪费）；
      *              ② 下了也要验魔数，不是 JPEG 就当没有，别喂给解码器。 */
-    size_t cap_bytes = (size_t)size_px * size_px * 2;    /* 72px → 10KB；给足余量 */
-    if (cap_bytes < 16384) cap_bytes = 16384;
+    /* JPEG 的压缩后体积不一定小于 RGB565 原始体积：实测 QQ 90×90 封面是
+     * 22,053 字节，而 90×90×2 只有 16,200 —— 旧上限会把它误判成 WebP。
+     * 64KiB 足够放常见 72/90/120/150px JPEG，同时仍会提前挡住大体积 WebP。 */
+    size_t cap_bytes = (size_t)size_px * size_px * 2;
+    if (cap_bytes < 65536) cap_bytes = 65536;
 
     char *jpeg = NULL;
     int status = 0;
     size_t jpeg_len = 0;
     esp_err_t err = http_get_body_lim(url, &jpeg, &jpeg_len, &status, cap_bytes);
     if (err == ESP_ERR_INVALID_SIZE) {
-        ESP_LOGW(TAG, "封面: 服务端没按 size=%d 转码（多半是 WebP，Navidrome 转不了）—— 用占位图",
-                 size_px);
+        ESP_LOGW(TAG, "封面: 图片超过 size=%d 的 %u KiB 下载上限（多半是 WebP）—— 用占位图",
+                 size_px, (unsigned)(cap_bytes / 1024));
         return err;
     }
     if (err != ESP_OK) {

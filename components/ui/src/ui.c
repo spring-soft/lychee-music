@@ -564,6 +564,7 @@ static void play_refresh(void)
     ae_state_t aes = audio_engine_state();
     bool paused  = audio_engine_is_paused();
     bool playing = (aes == AE_STATE_PLAYING) && !paused;
+    bool preparing = false;
     /* ★ 设备=服务器/蓝牙音箱：本机引擎是停的，进度/状态在 player 任务从服务器镜像过来。
      *   UI 这里**不能再写** player_status（否则 250ms 一次把镜像覆盖成"未播放、旧位置"，
      *   症状就是"屏幕/网页上进度冻住、状态一直 IDLE" —— 2026-10-17 实测踩到）。 */
@@ -571,6 +572,7 @@ static void play_refresh(void)
         pos     = st.position_ms;
         paused  = st.paused;
         playing = st.playing && !st.paused;
+        preparing = st.preparing;
     } else {
         /* 顺手把最新进度写回共享快照，供不依赖引擎的读者（M5 的网页）使用 */
         player_status_set_progress(pos, playing, paused, aes == AE_STATE_FINISHED);
@@ -637,14 +639,23 @@ static void play_refresh(void)
     uint32_t dur = st.duration_ms ? st.duration_ms : 1;
     if (pos > dur) pos = dur;
     int32_t permille = (int32_t)((uint64_t)pos * 1000 / dur);
-    if (lv_bar_get_value(s_bar) != permille) {
+    int32_t bar_value = preparing ? (int32_t)((uint64_t)st.preparing_pct * 10) : permille;
+    if (lv_bar_get_value(s_bar) != bar_value) {
         /* ⚠️ 这里【不能】用 LV_ANIM_ON：4Hz 步进值淡过去会像"追不上"。
          *    只有音量/亮度那种"一下跳 5%"的才适合动画，见 ui_pages.c。 */
-        lv_bar_set_value(s_bar, permille, LV_ANIM_OFF);
+        lv_bar_set_value(s_bar, bar_value, LV_ANIM_OFF);
     }
     char buf[16];
-    ui_fmt_mmss(pos, buf, sizeof(buf));
+    if (preparing) snprintf(buf, sizeof(buf), "%u%%", (unsigned)st.preparing_pct);
+    else           ui_fmt_mmss(pos, buf, sizeof(buf));
     ui_set_text(s_lbl_time_cur, buf);
+    static int last_preparing_bar = -1;
+    if (force || last_preparing_bar != (preparing ? 1 : 0)) {
+        last_preparing_bar = preparing ? 1 : 0;
+        lv_obj_set_style_bg_color(s_bar,
+                                  lv_color_hex(preparing ? 0x9A9AA0 : 0x1A73E8),
+                                  LV_PART_INDICATOR);
+    }
 
     /* 音频规格那行：<解码格式> <采样率>/<源位深>，如 "FLAC 44.1k/16"。
      * ⚠️ 只在内容真的变了才写 —— 这里每秒都会跑一遍，无条件 set_text 会让
@@ -655,7 +666,7 @@ static void play_refresh(void)
          * 而 GCC 无法从 `const char *fmt` 推断长度，必须靠 %.7s 限长 + 足够大的缓冲
          * 才能证明不会截断。7 个字符也正好够 MP3/FLAC/AAC/Opus/Vorbis/ALAC/PCM。 */
         char spec[48];
-        if (!fmt || !strcmp(fmt, "none")) {
+        if (preparing || !fmt || !strcmp(fmt, "none")) {
             spec[0] = 0;                       /* 没在放 → 留空，别显示上一次的残留 */
         } else {
             /* 采样率写成 44.1k / 48k / 96k：以 0.1kHz 为单位四舍五入，整数就不带小数点 */
@@ -696,6 +707,7 @@ static void play_refresh(void)
          *   直接显示「服务器播放」，别再显示转码/速度。
          *   本地模式（out=0）保持原样：上行直出/转码，下行拉流速率。 */
         bool remote = (player_out() != PLAYER_OUT_LOCAL);
+        bool preparing = remote && st.preparing;
         /* ★ 定时关闭进行中：这一行改成显示"剩余 mm:ss"（用户要求：把
          *   「服务器播放」那几个字替换成剩余时间），颜色用橙色提醒还在倒数。 */
         int slp = player_sleep_remaining_s();
@@ -704,6 +716,9 @@ static void play_refresh(void)
             snprintf(sbuf, sizeof(sbuf), "剩余 %d:%02d", slp / 60, slp % 60);
             ui_set_text(s_lbl_mode, sbuf);
             lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0xC77700), 0);
+        } else if (preparing) {
+            ui_set_text(s_lbl_mode, "准备缓存");
+            lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0x6E6E73), 0);
         } else {
             ui_set_text(s_lbl_mode, remote ? "服务器播放" : (raw ? "直出" : "转码"));
             lv_obj_set_style_text_color(s_lbl_mode,
@@ -715,7 +730,9 @@ static void play_refresh(void)
          *    以为是缓存被用掉了 80K。速率是这一屏唯一一直在动的数，
          *    它跟着歌的码率走（1623kbps 的歌显示 206K/s，555kbps 的显示 80K/s）。*/
         char nbuf[20];
-        if (remote) {
+        if (preparing) {
+            ui_set_text(s_lbl_net, st.preparing_state[0] ? st.preparing_state : "下载中");
+        } else if (remote) {
             ui_set_text(s_lbl_net, "");      /* 服务器播放：不显示本机网络速率 */
         } else {
             snprintf(nbuf, sizeof(nbuf), "%uK/s", (unsigned)kbs);
@@ -1073,13 +1090,13 @@ static void cover_task(void *arg)
                 esp_err_t ce;
                 if (st.back == SUB_BACK_QQ) {
                     char purl[192];
-                    esp_err_t ue = qqmusic_cover_url(st.cover_id, COVER_PX, purl, sizeof(purl));
+                    esp_err_t ue = qqmusic_cover_url(st.cover_id, QQ_COVER_PX, purl, sizeof(purl));
                     if (ue != ESP_OK || s_cover_tmp == NULL) {
                         ce = ue;
                     } else {
                         /* QQ 最小只给 90×90（没有 72），所以先解到临时缓冲再中心裁 */
                         uint16_t qw = 0, qh = 0;
-                        ce = subsonic_cover_rgb565_url(purl, COVER_PX, s_cover_tmp,
+                        ce = subsonic_cover_rgb565_url(purl, QQ_COVER_PX, s_cover_tmp,
                                                        (size_t)QQ_COVER_PX * QQ_COVER_PX * 2,
                                                        &qw, &qh);
                         if (ce == ESP_OK) {

@@ -13,7 +13,6 @@
         store
         hid_remote
         web_console
-        usblink
         ui
         spi_flash
         esp_app_format

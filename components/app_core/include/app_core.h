@@ -31,6 +31,9 @@ typedef struct {
     bool     playing;        /* 正在出声（非暂停/非结束） */
     bool     paused;
     bool     finished;
+    bool     preparing;      /* 服务器蓝牙模式正在准备本地缓存 */
+    uint8_t  preparing_pct;  /* 0..100，缓存准备总进度 */
+    char     preparing_state[16]; /* 下载中 / 写入标签 / 安装缓存 */
     bool     starred;
     uint32_t gen;            /* 换歌计数：异步结果（封面等）靠它对账，避免串台 */
     uint32_t sample_rate;
@@ -57,6 +60,9 @@ void player_status_set_song(const char *song_id, const char *title, const char *
 
 /* 只更新位置/播放状态（高频，轻量） */
 void player_status_set_progress(uint32_t position_ms, bool playing, bool paused, bool finished);
+
+/* 蓝牙 QQ 歌曲准备本地缓存时的灰色进度条；finish 后由调用方清 false。 */
+void player_status_set_preparing(bool preparing, int pct, const char *state);
 
 /* 队列信息。content_changed=true 时 queue_gen++（列表页据此重建行） */
 void player_status_set_queue(int index, int count, const char *source, bool content_changed);

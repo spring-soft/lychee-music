@@ -160,6 +160,15 @@ static void parse_status(const char *json, remote_status_t *st)
     st->gen    = (uint32_t)jint(r, "gen", 0);
     jstr(r, "error", st->err, sizeof(st->err));
 
+    const cJSON *cache = cJSON_GetObjectItem(r, "cache_prepare");
+    st->cache_active       = jbool(cache, "active");
+    st->cache_pct          = jint(cache, "pct", 0);
+    st->cache_download_pct = jint(cache, "download_pct", 0);
+    st->cache_bytes        = (uint32_t)jint(cache, "bytes", 0);
+    st->cache_total        = (uint32_t)jint(cache, "total", 0);
+    jstr(cache, "state", st->cache_state, sizeof(st->cache_state));
+    jstr(cache, "note",  st->cache_note,  sizeof(st->cache_note));
+
     const cJSON *song = cJSON_GetObjectItem(r, "song");
     jstr(song, "id",     st->id,     sizeof(st->id));
     jstr(song, "title",  st->title,  sizeof(st->title));
@@ -386,6 +395,8 @@ static esp_err_t ensure_modes(void)
 /* ============================================================ 命令 */
 
 esp_err_t player_remote_toggle(void) { return http_cmd("/v1/player/toggle"); }
+esp_err_t player_remote_pause(void)  { return http_cmd("/v1/player/pause"); }
+esp_err_t player_remote_resume(void) { return http_cmd("/v1/player/resume"); }
 esp_err_t player_remote_next(void)   { return http_cmd("/v1/player/next"); }
 esp_err_t player_remote_prev(void)   { return http_cmd("/v1/player/prev"); }
 esp_err_t player_remote_stop(void)   { return http_cmd("/v1/player/stop"); }
